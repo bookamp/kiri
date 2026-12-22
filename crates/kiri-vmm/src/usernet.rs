@@ -45,12 +45,21 @@ const TCP_MSS: usize = 1460;
 const TCP_RECV_WIN: u16 = 65535;
 const TCP_MAX_INFLIGHT: usize = 128 * 1024;
 const MAX_UDP_PAYLOAD: usize = 1472;
-const MAX_UDP_FLOWS: usize = 256;
+const MAX_UDP_FLOWS: usize = 2048;
 const MAX_TCP_FLOWS: usize = 1024;
 const MAX_TCP_TO_HOST: usize = TCP_RECV_WIN as usize;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_RETX_INTERVAL: Duration = Duration::from_millis(250);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn udp_idle_timeout(remote_port: u16) -> Duration {
+    if remote_port == 53 {
+        UDP_DNS_IDLE_TIMEOUT
+    } else {
+        UDP_IDLE_TIMEOUT
+    }
+}
 
 pub fn parse_mac(s: &str) -> io::Result<[u8; 6]> {
     let mut mac = [0u8; 6];
@@ -530,7 +539,40 @@ impl NetState {
         self.push_rx(frame);
     }
 
+    fn reap_udp_flows(&mut self, now: Instant) {
+        self.udp.retain(|k, f| now.duration_since(f.last_active) < udp_idle_timeout(k.remote_port));
+    }
+
+    /// Reaps expired UDP flows and, if still at `max_flows`, evicts the oldest
+    /// flow (preferring short-lived DNS port 53 flows before persistent UDP
+    /// tunnels) so high-rate DNS recursion does not starve outbound UDP (#1567).
+    fn make_room_for_udp_flow(&mut self, max_flows: usize, now: Instant) -> bool {
+        if max_flows == 0 {
+            return false;
+        }
+        if self.udp.len() < max_flows {
+            return true;
+        }
+        self.reap_udp_flows(now);
+        while self.udp.len() >= max_flows {
+            let victim = self
+                .udp
+                .iter()
+                .filter(|(k, _)| k.remote_port == 53)
+                .min_by_key(|(_, f)| f.last_active)
+                .or_else(|| self.udp.iter().min_by_key(|(_, f)| f.last_active))
+                .map(|(&k, _)| k);
+            let Some(victim) = victim else { break };
+            self.udp.remove(&victim);
+        }
+        self.udp.len() < max_flows
+    }
+
     fn handle_udp(&mut self, src_ip: [u8; 4], dst_ip: [u8; 4], udp: &[u8]) {
+        self.handle_udp_with_cap(src_ip, dst_ip, udp, MAX_UDP_FLOWS);
+    }
+
+    fn handle_udp_with_cap(&mut self, src_ip: [u8; 4], dst_ip: [u8; 4], udp: &[u8], max_flows: usize) {
         if udp.len() < 8 {
             return;
         }
@@ -564,7 +606,7 @@ impl NetState {
             flow.last_active = now;
             flow.fd.as_raw_fd()
         } else {
-            if self.udp.len() >= MAX_UDP_FLOWS {
+            if !self.make_room_for_udp_flow(max_flows, now) {
                 return;
             }
             let Ok(sock) = make_nonblock_sock(libc::AF_INET, libc::SOCK_DGRAM, 0) else { return };
@@ -1219,7 +1261,7 @@ pub fn spawn_net_worker(host: Arc<NetHost>, wake_r: OwnedFd, mut link: impl Gues
                 retransmit_tcp_frames(&mut g, now);
 
                 // Expire idle UDP / ICMP / closed TCP flows.
-                g.udp.retain(|_, f| now.duration_since(f.last_active) < UDP_IDLE_TIMEOUT);
+                g.reap_udp_flows(now);
                 g.icmp.retain(|f| now.duration_since(f.last_active) < Duration::from_secs(15));
                 g.tcp.retain(|_, f| f.state != TcpState::Closed && now.duration_since(f.last_active) < TCP_IDLE_TIMEOUT);
 
@@ -1995,5 +2037,75 @@ mod tests {
         assert!(udp_srv.recv_from(&mut buf).is_err(), "UDP datagram to gateway reached 127.0.0.1 with host_loopback=false");
         assert!(listener.accept().is_err(), "TCP SYN to gateway reached 127.0.0.1 with host_loopback=false");
         drop(nat);
+    }
+
+    #[test]
+    fn udp_dns_flows_expire_faster_and_cap_evicts_oldest_dns_first() {
+        let mac = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x07];
+        let mut st = NetState {
+            guest_mac: mac,
+            host_loopback: true,
+            rx_frames: VecDeque::new(),
+            tcp: HashMap::new(),
+            udp: HashMap::new(),
+            icmp: Vec::new(),
+            isn_counter: 1,
+        };
+        let insert_flow = |st: &mut NetState, guest_port: u16, remote_ip: [u8; 4], remote_port: u16, last_active: Instant| {
+            let (_r_fd, w_fd) = make_wake_pipe().unwrap();
+            let key = FlowKey { guest_ip: GUEST_IP, guest_port, remote_ip, remote_port };
+            st.udp.insert(
+                key,
+                UdpFlow {
+                    fd: w_fd,
+                    reply_src_ip: remote_ip,
+                    reply_src_port: remote_port,
+                    expected_peer_ip: remote_ip,
+                    expected_peer_port: remote_port,
+                    last_active,
+                },
+            );
+            key
+        };
+
+        // 1. DNS (port 53) flows reap after UDP_DNS_IDLE_TIMEOUT (10s), while
+        // non-DNS UDP flows stay active until UDP_IDLE_TIMEOUT (60s).
+        let now = Instant::now();
+        let dns_expired = insert_flow(&mut st, 41001, [1, 1, 1, 1], 53, now - UDP_DNS_IDLE_TIMEOUT - Duration::from_secs(1));
+        let dns_fresh = insert_flow(&mut st, 41002, [1, 1, 1, 1], 53, now - Duration::from_secs(2));
+        let wg_active = insert_flow(&mut st, 41003, [9, 9, 9, 9], 51820, now - UDP_DNS_IDLE_TIMEOUT - Duration::from_secs(5));
+        st.reap_udp_flows(now);
+        assert!(!st.udp.contains_key(&dns_expired), "port 53 flow older than UDP_DNS_IDLE_TIMEOUT must expire");
+        assert!(st.udp.contains_key(&dns_fresh), "fresh port 53 flow must stay");
+        assert!(st.udp.contains_key(&wg_active), "non-DNS UDP flow younger than UDP_IDLE_TIMEOUT must stay");
+
+        // 2. When full of active flows, eviction prefers the oldest DNS (port 53)
+        // flow before touching an even older non-DNS UDP tunnel flow.
+        st.udp.clear();
+        let old_tunnel = insert_flow(&mut st, 42001, [9, 9, 9, 9], 1194, now - Duration::from_secs(20));
+        let older_dns = insert_flow(&mut st, 42002, [1, 1, 1, 1], 53, now - Duration::from_secs(5));
+        let newer_dns = insert_flow(&mut st, 42003, [8, 8, 8, 8], 53, now - Duration::from_secs(1));
+        assert!(st.make_room_for_udp_flow(3, now));
+        assert_eq!(st.udp.len(), 2);
+        assert!(st.udp.contains_key(&old_tunnel), "persistent non-DNS flow must be preserved while DNS flows exist");
+        assert!(!st.udp.contains_key(&older_dns), "oldest port 53 flow must be evicted first");
+        assert!(st.udp.contains_key(&newer_dns), "newer port 53 flow must remain");
+
+        // 3. When no port 53 flows exist, fall back to evicting the globally oldest flow,
+        // and verify handle_udp_with_cap accepts a brand-new DNS query at cap (#1567).
+        st.udp.clear();
+        let oldest_non_dns = insert_flow(&mut st, 43001, [9, 9, 9, 9], 3478, now - Duration::from_secs(10));
+        let newer_non_dns = insert_flow(&mut st, 43002, [9, 9, 9, 9], 1194, now - Duration::from_secs(2));
+        let dns_srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_port = dns_srv.local_addr().unwrap().port();
+        dns_srv.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let query = build_udp_frame(GW_MAC, GUEST_IP, 43003, GW_IP, srv_port, b"dns-cap-test");
+        st.handle_udp_with_cap(GUEST_IP, GW_IP, &query[ETH_HLEN + 20..], 2);
+        assert_eq!(st.udp.len(), 2, "table must stay bounded at cap");
+        assert!(!st.udp.contains_key(&oldest_non_dns), "oldest flow must be evicted at cap");
+        assert!(st.udp.contains_key(&newer_non_dns), "newer flow must stay");
+        let mut recv_buf = [0u8; 64];
+        let (n, _) = dns_srv.recv_from(&mut recv_buf).expect("new UDP flow after eviction must forward packet");
+        assert_eq!(&recv_buf[..n], b"dns-cap-test");
     }
 }
